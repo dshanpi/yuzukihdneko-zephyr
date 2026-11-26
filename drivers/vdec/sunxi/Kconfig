@@ -106,6 +106,14 @@ config VDEC_SUNXI_MEM_ALIGN
 	help
 	  Alignment of every buffer handed to the video engine.
 
+config VDEC_SUNXI_DEDICATED_POOL
+	bool "Reserve a dedicated contiguous heap pool for the video engine"
+	default n
+	help
+	  Allocate a single contiguous block of VDEC_SUNXI_MAX_MEMORY_KB at driver init
+	  so small allocations elsewhere in the application cannot fragment the C heap
+	  and prevent large H.264 picture pools from allocating after resolution changes.
+
 config VDEC_SUNXI_LOG_LEVEL
 	int "Log level of the video engine driver"
 	default 3

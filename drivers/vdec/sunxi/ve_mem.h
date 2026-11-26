@@ -15,6 +15,9 @@
 
 #include <stddef.h>
 
+/* Reserve the dedicated pool at driver init when CONFIG_VDEC_SUNXI_DEDICATED_POOL is enabled */
+void ve_mem_init(void);
+
 /* Cache line aligned memory of at least @p size bytes, NULL when there is none */
 void *ve_mem_alloc(size_t size);
 void ve_mem_free(void *mem);

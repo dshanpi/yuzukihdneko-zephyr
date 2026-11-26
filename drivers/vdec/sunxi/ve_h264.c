@@ -171,41 +171,7 @@ static int start_sequence(struct h264 *h, const struct h264_sps *sps)
 		return -ENOTSUP;
 	}
 	h264_dpb_init(&h->dpb, sps);
-	h->dpb_ready = 1;
-	h->act_sps = sps;
 
-	if (POOL(h) == NULL) {
-		struct ve_pool_config cfg = {0};
-
-		/*
-		 * A picture for every reference, one being decoded, one for the conversion and two
-		 * for the application; fewer when the memory budget is smaller than that (never less
-		 * than the references plus the two pictures the decoding needs).
-		 */
-		size_t pic_bytes = (size_t)ROUND_UP(sps->mb_width * 16, 32) * ROUND_UP(sps->mb_height * 16, 32) +
-				   2 * (size_t)ROUND_UP((sps->mb_width * 16 + 1) / 2, 16) *
-				   ROUND_UP((sps->mb_height * 16 + 1) / 2, 32);
-		size_t fixed = (size_t)(h->dpb.size + 1) * 2 *
-			       ROUND_UP((size_t)mbs * MVCOL_BYTES_PER_MB, 2048) +
-			       (size_t)mbs * MB_INFO_BYTES_PER_MB * 2;
-		int pictures = (int)h->dpb.size + CONFIG_VDEC_SUNXI_H264_EXTRA_PICTURES;
-
-		while (pictures > (int)h->dpb.size + 3 &&
-		       (size_t)pictures * pic_bytes + fixed >
-			       h->session->memory_budget) {
-			pictures--;
-		}
-		cfg.frames = pictures;
-		cfg.width = (int)(sps->mb_width * 16);
-		cfg.height = (int)(sps->mb_height * 16);
-		cfg.format = VE_PIX_TILED_420;
-		POOL(h) = ve_pool_create(&cfg);
-		h->pool_mbw = sps->mb_width;
-		h->pool_mbh = sps->mb_height;
-		if (POOL(h) == NULL) {
-			return -ENOMEM;
-		}
-	}
 	if (h->deblock_buf == NULL) {
 		h->deblock_buf = hw_alloc((size_t)sps->mb_width * DEBLOCK_BYTES_PER_MB_COL);
 		h->intra_buf = hw_alloc(INTRA_PRED_BASE + (size_t)sps->mb_width * INTRA_PRED_PER_MB_COL);
@@ -225,11 +191,54 @@ static int start_sequence(struct h264 *h, const struct h264_sps *sps)
 			}
 		}
 	}
+	if (POOL(h) == NULL) {
+		struct ve_pool_config cfg = {0};
+
+		/*
+		 * A picture for every reference, one being decoded, one for the conversion and two
+		 * for the application; fewer when the memory budget is smaller than that (never less
+		 * than the references plus the three pictures the decoding/display path needs).
+		 */
+		size_t pic_bytes = (size_t)ROUND_UP(sps->mb_width * 16, 32) * ROUND_UP(sps->mb_height * 16, 32) +
+				   2 * (size_t)ROUND_UP((sps->mb_width * 16 + 1) / 2, 16) *
+				   ROUND_UP((sps->mb_height * 16 + 1) / 2, 32);
+		size_t fixed = (size_t)(h->dpb.size + 1) * 2 *
+			       ROUND_UP((size_t)mbs * MVCOL_BYTES_PER_MB, 2048) +
+			       (size_t)mbs * MB_INFO_BYTES_PER_MB * 2;
+		int pictures = (int)h->dpb.size + CONFIG_VDEC_SUNXI_H264_EXTRA_PICTURES;
+
+		while (pictures > (int)h->dpb.size + 3 &&
+		       (size_t)pictures * pic_bytes + fixed >
+			       h->session->memory_budget) {
+			pictures--;
+		}
+		cfg.width = (int)(sps->mb_width * 16);
+		cfg.height = (int)(sps->mb_height * 16);
+		cfg.format = VE_PIX_TILED_420;
+		while (pictures >= (int)h->dpb.size + 3) {
+			cfg.frames = pictures;
+			POOL(h) = ve_pool_create(&cfg);
+			if (POOL(h) != NULL) {
+				break;
+			}
+			pictures--;
+		}
+		h->pool_mbw = sps->mb_width;
+		h->pool_mbh = sps->mb_height;
+		if (POOL(h) == NULL) {
+			return -ENOMEM;
+		}
+	}
 	ve_hw_select(VE_HW_H264);
 	if (!h->hw_ready) {
 		ve_h264_hw_open(&h->hw);
 		h->hw_ready = 1;
 	}
+	h->dpb_ready = 1;
+	h->act_sps = sps;
+	LOG_INF("h264 %ux%u: refs=%u dpb=%u reorder=%u pool=%d", sps->mb_width * 16U,
+		sps->mb_height * 16U, sps->max_num_ref_frames, h->dpb.size, h->dpb.num_reorder,
+		ve_pool_total(POOL(h)));
 
 	return 0;
 }
@@ -305,16 +314,24 @@ static int new_picture(struct h264 *h, const struct h264_slice_hdr *hdr, int64_t
 	int slot, top, bottom;
 	struct ve_picture *pic;
 
+	if (ve_pool_total(POOL(h)) >= (int)h->dpb.size + 4 && ve_pool_free(POOL(h)) < 1) {
+		return -EAGAIN;
+	}
 	if (hdr->idr) {
-		drain(h, 1);
+		/* Unmark refs before draining so output_picture() uses ve_pool_submit() and frees
+		 * each tiled picture immediately after linear conversion (only 1 spare needed). */
 		for (int i = 0; i < H264_DPB_SLOTS; i++) {
 			h->dpb.pic[i].ref = H264_REF_NONE;
 		}
+		drain(h, 1);
 		release_unused(h);
 		h->dpb.poc.prev_poc_msb = h->dpb.poc.prev_poc_lsb = 0;
 	}
 	slot = h264_dpb_alloc(&h->dpb);
 	while (slot < 0) {
+		if (ve_pool_total(POOL(h)) >= (int)h->dpb.size + 4 && ve_pool_free(POOL(h)) < 1) {
+			return -EAGAIN;
+		}
 		int o = h264_dpb_output_next(&h->dpb, 1);
 
 		if (o < 0) {
@@ -323,6 +340,11 @@ static int new_picture(struct h264 *h, const struct h264_slice_hdr *hdr, int64_t
 		output_picture(h, o);
 		release_unused(h);
 		slot = h264_dpb_alloc(&h->dpb);
+	}
+	/* Keep one spare picture for tiled->linear conversion when the pool has headroom */
+	if (ve_pool_total(POOL(h)) >= (int)h->dpb.size + 4 && ve_pool_free(POOL(h)) < 2) {
+		memset(&h->dpb.pic[slot], 0, sizeof(h->dpb.pic[slot]));
+		return -EAGAIN;
 	}
 	pic = ve_pool_acquire(POOL(h));
 	if (pic == NULL) {
@@ -732,7 +754,7 @@ static enum ve_step h264_step(void *ctx, bool eos)
 			r = new_picture(h, &hdr, unit->pts);
 			if (r == -EAGAIN) {
 				ve_stream_unread(stream, unit);
-				return VE_STEP_NEED_PICTURE;
+				return h->released ? VE_STEP_PROGRESS : VE_STEP_NEED_PICTURE;
 			}
 			if (r != 0) {
 				ret = VE_STEP_UNSUPPORTED;

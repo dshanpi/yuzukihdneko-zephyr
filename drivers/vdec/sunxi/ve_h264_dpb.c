@@ -22,8 +22,17 @@ void h264_dpb_init(struct h264_dpb *d, const struct h264_sps *sps)
 		size = H264_DPB_SLOTS - 1;
 	}
 	d->size = size;
-	d->use_reorder = sps->bitstream_restriction;
-	d->num_reorder = sps->num_reorder_frames;
+	d->use_reorder = 1;
+	if (sps->bitstream_restriction) {
+		d->num_reorder = sps->num_reorder_frames;
+	} else if (sps->profile_idc == 66 || sps->profile_idc == 44 || sps->poc_type == 2) {
+		d->num_reorder = 0;
+	} else {
+		d->num_reorder = d->size;
+	}
+	if (d->num_reorder > d->size) {
+		d->num_reorder = d->size;
+	}
 }
 
 static int frame_only(const struct h264_slice_hdr *h)

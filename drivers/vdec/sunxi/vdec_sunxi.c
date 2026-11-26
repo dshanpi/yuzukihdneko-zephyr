@@ -450,6 +450,7 @@ static int vdec_sunxi_init(const struct device *dev)
 	struct vdec_sunxi_data *dd = dev->data;
 
 	k_sem_init(&dd->claim, 1, 1);
+	ve_mem_init();
 
 	return 0;
 }

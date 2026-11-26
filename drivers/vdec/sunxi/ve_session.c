@@ -329,10 +329,11 @@ enum ve_step ve_session_step(struct ve_session *s, bool eos)
 	enum ve_step step;
 
 	/*
-	 * The engine writes tiled pictures and converts each one into a second, linear picture, so a
-	 * decoding step needs two free pictures.
+	 * JPEG decodes and converts a picture in a single step, so it needs two free pictures before
+	 * starting. H.264 manages picture acquisition inside new_picture() so AUD/finish_picture and
+	 * continuation slices can still complete when only one free picture remains.
 	 */
-	if (s->codec->id != VE_CODEC_PNG && s->pool != NULL && ve_pool_free(s->pool) < 2) {
+	if (s->codec->id == VE_CODEC_JPEG && s->pool != NULL && ve_pool_free(s->pool) < 2) {
 		return VE_STEP_NEED_PICTURE;
 	}
 
