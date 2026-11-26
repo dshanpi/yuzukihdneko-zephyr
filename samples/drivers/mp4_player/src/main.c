@@ -233,8 +233,11 @@ static void audio_main(void *a, void *b, void *c)
 	}
 	i2s_trigger(codec_i2s, I2S_DIR_TX, I2S_TRIGGER_DRAIN);
 	k_sleep(K_MSEC(300));
+	audio_running = false;
+	i2s_trigger(codec_i2s, I2S_DIR_TX, I2S_TRIGGER_DROP);
 	audio_codec_stop_output(codec_ctl);
 out:
+	audio_running = false;
 	free(dec);
 	free(buf);
 	audio_done = true;
@@ -488,22 +491,12 @@ int main(void)
 	printk("playing %s: %ux%u, %u frames%s\n", CONFIG_SAMPLE_MP4_FILE, v->width, v->height,
 	       v->sample_count, mp4.audio.codec == MP4_CODEC_AAC ? ", with sound" : ", no sound");
 
-	if (mp4.audio.codec == MP4_CODEC_AAC &&
-	    (mp4.audio.sample_rate == 48000U || mp4.audio.sample_rate == 44100U)) {
-		k_thread_create(&audio_thread, audio_stack, K_THREAD_STACK_SIZEOF(audio_stack),
-				audio_main, NULL, NULL, NULL, 3, 0, K_NO_WAIT);
-	} else {
-		if (mp4.audio.codec == MP4_CODEC_AAC) {
-			printk("the audio is %u Hz, only 48000 and 44100 Hz are played\n",
-			       mp4.audio.sample_rate);
-		}
-		audio_done = true;
-	}
+	bool has_audio = (mp4.audio.codec == MP4_CODEC_AAC &&
+			  (mp4.audio.sample_rate == 48000U || mp4.audio.sample_rate == 44100U));
 
-	ret = vdec_stream_open(vdec_dev, &scfg, &stream);
-	if (ret != 0) {
-		printk("cannot open the decoder: %d\n", ret);
-		return 0;
+	if (!has_audio && mp4.audio.codec == MP4_CODEC_AAC) {
+		printk("the audio is %u Hz, only 48000 and 44100 Hz are played\n",
+		       mp4.audio.sample_rate);
 	}
 	raw = malloc(v->max_sample);
 	ab = malloc(v->max_sample + 1024);
@@ -511,14 +504,38 @@ int main(void)
 		printk("no memory\n");
 		return 0;
 	}
-	mp4_iter_init(v, &it);
 	play_stats.width = v->width;
 	play_stats.height = v->height;
-	k_thread_create(&disp_thread, disp_stack, K_THREAD_STACK_SIZEOF(disp_stack), disp_main, NULL,
-			NULL, NULL, 5, 0, K_NO_WAIT);
-	k_thread_name_set(&disp_thread, "display");
 	overlay_start();
-	start_ms = last_report = k_uptime_get();
+
+	for (uint32_t loop = 1;; loop++) {
+		audio_running = false;
+		audio_done = !has_audio;
+		audio_frames_out = 0;
+		ab_len = 0;
+		ab_used = 0;
+		pending_pts = -1;
+		eof = false;
+		flushed = false;
+		first = true;
+		t_get = t_read = t_feed = t_show = t_wait = 0;
+		report_frames = report_drop = 0;
+
+		ret = vdec_stream_open(vdec_dev, &scfg, &stream);
+		if (ret != 0) {
+			printk("cannot open the decoder: %d\n", ret);
+			return 0;
+		}
+		if (has_audio) {
+			k_thread_create(&audio_thread, audio_stack,
+					K_THREAD_STACK_SIZEOF(audio_stack), audio_main, NULL, NULL,
+					NULL, 3, 0, K_NO_WAIT);
+		}
+		mp4_iter_init(v, &it);
+		k_thread_create(&disp_thread, disp_stack, K_THREAD_STACK_SIZEOF(disp_stack),
+				disp_main, NULL, NULL, NULL, 5, 0, K_NO_WAIT);
+		k_thread_name_set(&disp_thread, "display");
+		start_ms = last_report = k_uptime_get();
 
 	while (true) {
 		uint32_t c0;
@@ -615,19 +632,22 @@ int main(void)
 			flushed = true;
 		}
 	}
-	{
-		struct vdec_frame end = {0};
+		{
+			struct vdec_frame end = {0};
 
-		k_msgq_put(&disp_q, &end, K_FOREVER);
-		k_thread_join(&disp_thread, K_FOREVER);
-		release_done(vdec_dev);
+			k_msgq_put(&disp_q, &end, K_FOREVER);
+			k_thread_join(&disp_thread, K_FOREVER);
+			display_sunxi_hide_yuv(disp);
+			display_sunxi_wait_vsync(disp, 50);
+			release_done(vdec_dev);
+		}
+		vdec_stream_close(vdec_dev, stream);
+		if (has_audio) {
+			k_thread_join(&audio_thread, K_FOREVER);
+		}
+		printk("loop %u done: %u shown, %u dropped, %u audio underruns\n", loop,
+		       shown_count, dropped_count, audio_underruns);
 	}
-	printk("done: %u shown, %u dropped, %u audio underruns\n", shown_count, dropped_count,
-	       audio_underruns);
-	while (!audio_done) {
-		k_msleep(100);
-	}
-	k_sleep(K_FOREVER);
 
 	return 0;
 }
